@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""
+vcrush — video & image compression CLI using ffmpeg
+Usage: vcrush [folder]   (defaults to current directory)
+"""
+
+import os
+import sys
+import subprocess
+import shutil
+import math
+import time
+import threading
+import tty
+import termios
+import re
+
+# ── ANSI ───────────────────────────────────────────────────────────────────────
+R   = "\033[0m"
+B   = "\033[1m"
+DIM = "\033[2m"
+CY  = "\033[96m"
+GR  = "\033[92m"
+YL  = "\033[93m"
+RD  = "\033[91m"
+BL  = "\033[94m"
+EL  = "\033[2K"
+
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".flv", ".wmv", ".ts", ".mts"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".heic", ".heif"}
+
+# ── Terminal ───────────────────────────────────────────────────────────────────
+
+def getch():
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == '\x1b':
+            ch2 = sys.stdin.read(1)
+            ch3 = sys.stdin.read(1)
+            return ch + ch2 + ch3
+        return ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+def hide_cursor(): print("\033[?25l", end="", flush=True)
+def show_cursor(): print("\033[?25h", end="", flush=True)
+def clear():       os.system("clear")
+def move_up(n):    print(f"\033[{n}A", end="", flush=True)
+
+def overwrite_lines(lines):
+    """Rewrite a fixed block of lines in-place without flicker.
+    Call once to print, then call again to redraw — it moves the cursor
+    back up by len(lines) and overwrites each line cleanly."""
+    out = []
+    for line in lines:
+        out.append(f"\r{EL}{line}")
+    sys.stdout.write("\n".join(out))
+    sys.stdout.write(f"\033[{len(lines)-1}A\r")
+    sys.stdout.flush()
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def hr(width=62):
+    return DIM + "─" * width + R
+
+def sizeof_fmt(b):
+    for u in ("B","KB","MB","GB"):
+        if abs(b) < 1024.0: return f"{b:.1f} {u}"
+        b /= 1024.0
+    return f"{b:.1f} TB"
+
+def get_duration(path):
+    try:
+        r = subprocess.run(
+            ["ffprobe","-v","error","-show_entries","format=duration",
+             "-of","default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=10)
+        return float(r.stdout.strip())
+    except: return None
+
+def fmt_dur(s):
+    if s is None: return "?"
+    m,s = divmod(int(s),60); h,m = divmod(m,60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+def target_kbps(target_mb, dur, abr=128):
+    bits = target_mb*8*1024*1024 - abr*1000*dur
+    return max(100, int(bits/dur/1000))
+
+def header(tag=""):
+    print()
+    t = f"  {DIM}[{tag}]{R}" if tag else ""
+    print(f"  {B}{CY}▓ vcrush{R}{t}  {DIM}ffmpeg compressor{R}")
+    print(f"  {hr()}")
+    print()
+
+# ── Progress bar (threaded) ────────────────────────────────────────────────────
+
+class Bar:
+    def __init__(self, width=40):
+        self.width = width
+        self.pct   = 0.0
+        self.label = ""
+        self._stop = False
+        self._t    = None
+
+    def _line(self, pct, suffix=""):
+        f = int(self.width * pct / 100)
+        b = "█"*f + "░"*(self.width-f)
+        return f"\r  {CY}{b}{R} {YL}{pct:5.1f}%{R}  {DIM}{suffix}{R}"
+
+    def start(self):
+        self._stop = False
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+
+    def _run(self):
+        sp = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"]
+        i  = 0
+        while not self._stop:
+            print(self._line(self.pct, f"{sp[i%len(sp)]} {self.label}"), end="", flush=True)
+            time.sleep(0.08); i += 1
+
+    def update(self, pct): self.pct = min(pct, 99.9)
+
+    def finish(self, msg="done"):
+        self._stop = True
+        if self._t: self._t.join()
+        print(self._line(100.0, f"{GR}✓ {msg}{R}"), flush=True)
+        print()
+
+# ── Mode picker ────────────────────────────────────────────────────────────────
+
+def pick_mode():
+    opts = ["🎬  Video", "🖼   Image"]
+    cur  = 0
+    clear(); header()
+    print(f"  {B}What do you want to compress?{R}")
+    print(f"  {hr()}\n")
+
+    def render(first=False):
+        lines = []
+        for i,o in enumerate(opts):
+            if i==cur: lines.append(f"  {CY}❯{R} {B}{o}{R}   ")
+            else:      lines.append(f"    {DIM}{o}{R}   ")
+        lines.append("")
+        lines.append(f"  {DIM}↑↓ move   ↵ select   q quit{R}")
+        if first:
+            for l in lines: print(l)
+            # park cursor at bottom of block
+        else:
+            move_up(len(lines))
+            for l in lines: print(f"\r{EL}{l}")
+
+    render(first=True)
+    hide_cursor()
+    try:
+        while True:
+            k = getch()
+            if   k == '\x1b[A': cur = (cur-1)%len(opts)
+            elif k == '\x1b[B': cur = (cur+1)%len(opts)
+            elif k in ('\r','\n'): break
+            elif k in ('q','\x03'): show_cursor(); sys.exit(0)
+            render()
+    finally: show_cursor()
+    return ["video","image"][cur]
+
+# ── File picker ────────────────────────────────────────────────────────────────
+
+def pick_files(files, mode):
+    # Pre-fetch durations once so arrow movement is instant
+    durations = {}
+    if mode == "video":
+        for name,path,size in files:
+            durations[path] = get_duration(path)
+
+    selected = set()
+    cursor   = 0
+    page     = 0
+    PS       = 12
+
+    def build_lines():
+        total = len(files); pages = max(1,math.ceil(total/PS))
+        start = page*PS; chunk = files[start:start+PS]
+        lines = []
+        for ri,(name,path,size) in enumerate(chunk):
+            ai   = start+ri
+            tick = f"{GR}✓{R}" if ai in selected else f"{DIM}·{R}"
+            arr  = f"{CY}❯{R}" if ai==cursor else " "
+            sz   = f"{YL}{sizeof_fmt(size)}{R}"
+            ex   = f"  {DIM}{fmt_dur(durations.get(path))}{R}" if mode=="video" else ""
+            nm   = name if len(name)<=44 else name[:41]+"..."
+            lines.append(f"  {arr} {tick} {DIM}{ai+1:>2}.{R} {nm:<44} {sz:>12}{ex}  ")
+        # pad to full page so lines never shift
+        while len(lines) < PS:
+            lines.append("")
+        lines.append("")
+        lines.append(f"  {hr()}")
+        sl = ", ".join(str(s+1) for s in sorted(selected)) or f"{DIM}none{R}"
+        lines.append(f"  Selected: {CY}{sl}{R}                    ")
+        if pages>1:
+            lines.append(f"  {DIM}Page {page+1}/{pages}  ← → change page{R}  ")
+        else:
+            lines.append("")
+        lines.append(f"  {DIM}↑↓ move   space toggle   a all   c clear   ↵ go   q quit{R}")
+        return lines
+
+    clear(); header(mode)
+    print(f"  {B}Select files{R}  {DIM}({os.getcwd()}){R}")
+    print(f"  {hr()}\n")
+
+    lines = build_lines()
+    for l in lines: print(l)
+    n_lines = len(lines)
+
+    hide_cursor()
+    try:
+        while True:
+            k = getch()
+            total = len(files); pages = max(1,math.ceil(total/PS))
+            prev_page = page
+            if k=='\x1b[A':
+                if cursor>0:
+                    cursor-=1
+                    if cursor<page*PS: page=max(0,page-1)
+            elif k=='\x1b[B':
+                if cursor<total-1:
+                    cursor+=1
+                    if cursor>=(page+1)*PS: page=min(pages-1,page+1)
+            elif k=='\x1b[C': page=min(pages-1,page+1); cursor=page*PS
+            elif k=='\x1b[D': page=max(0,page-1); cursor=page*PS
+            elif k==' ':
+                if cursor in selected: selected.discard(cursor)
+                else: selected.add(cursor)
+            elif k=='a': selected=set(range(total))
+            elif k=='c': selected.clear()
+            elif k in ('\r','\n'):
+                if selected: break
+            elif k in ('q','\x03'):
+                show_cursor(); print(f"\n  {DIM}Bye!{R}\n"); sys.exit(0)
+
+            new_lines = build_lines()
+            move_up(n_lines)
+            for l in new_lines: print(f"\r{EL}{l}")
+            n_lines = len(new_lines)
+    finally: show_cursor()
+    return [files[i] for i in sorted(selected)]
+
+# ── Arrow menu helper ──────────────────────────────────────────────────────────
+
+def arrow_menu(title, opts, default=0):
+    cur = default
+
+    def build_lines():
+        lines = [f"  {B}{title}{R}"]
+        for i,(label,desc) in enumerate(opts):
+            a = f"{CY}❯{R}" if i==cur else " "
+            d = f"  {DIM}{desc}{R}" if desc else ""
+            lines.append(f"  {a} {label}{d}   ")
+        lines.append(f"  {DIM}↑↓ move   ↵ select{R}")
+        return lines
+
+    print()
+    lines = build_lines()
+    for l in lines: print(l)
+    n_lines = len(lines)
+
+    hide_cursor()
+    try:
+        while True:
+            k = getch()
+            if   k=='\x1b[A': cur=(cur-1)%len(opts)
+            elif k=='\x1b[B': cur=(cur+1)%len(opts)
+            elif k in ('\r','\n'): break
+            elif k in ('q','\x03'): show_cursor(); sys.exit(0)
+            new_lines = build_lines()
+            move_up(n_lines)
+            for l in new_lines: print(f"\r{EL}{l}")
+            n_lines = len(new_lines)
+    finally:
+        show_cursor()
+    # leave cursor after the block
+    print()
+    return cur
+
+# ── Video options ──────────────────────────────────────────────────────────────
+
+def video_opts(files):
+    clear(); header("video")
+    print(f"  {B}Options{R}\n  {hr()}\n")
+    for n,_,s in files: print(f"    {DIM}• {n}  ({sizeof_fmt(s)}){R}")
+    print()
+
+    si = arrow_menu("1. Target size", [("10 MB","messaging / sharing"),("25 MB",""),("50 MB",""),("Custom MB","")])
+    if si==3:
+        show_cursor(); print(f"\n  Enter MB: ", end=""); 
+        try: target_mb=float(input())
+        except: target_mb=10
+        hide_cursor()
+    else: target_mb=[10,25,50][si]
+    print(f"  {GR}✓ {target_mb} MB{R}")
+
+    show_cursor()
+    print(f"\n  {B}2. Output suffix{R}  {DIM}(default: _compressed){R}\n  > ", end="")
+    s = input().strip(); suffix = s if s else "_compressed"
+    print(f"\n  {B}3. Output folder{R}  {DIM}(↵ = same){R}\n  > ", end="")
+    d = input().strip(); out_dir = d if d else None
+    if out_dir: os.makedirs(out_dir, exist_ok=True)
+    hide_cursor()
+    print(f"  {GR}✓ suffix={suffix}  out={out_dir or 'same'}{R}")
+
+    ai = arrow_menu("4. Audio", [("128k","default"),("96k",""),("192k","higher quality"),("Strip","")])
+    abr= [128,96,192,0][ai]
+    print(f"  {GR}✓ audio={'stripped' if not abr else str(abr)+'k'}{R}")
+
+    ci = arrow_menu("5. Codec", [("H.264 / libx264","universal"),("H.265 / libx265","smaller, slower")])
+    codec=["libx264","libx265"][ci]
+    print(f"  {GR}✓ {codec}{R}\n")
+    show_cursor()
+    return {"target_mb":target_mb,"suffix":suffix,"out_dir":out_dir,"audio_kbps":abr,"codec":codec}
+
+# ── Image options ──────────────────────────────────────────────────────────────
+
+def image_opts(files):
+    clear(); header("image")
+    print(f"  {B}Options{R}\n  {hr()}\n")
+    for n,_,s in files: print(f"    {DIM}• {n}  ({sizeof_fmt(s)}){R}")
+    print()
+
+    qi = arrow_menu("1. Quality", [("85 — high",""),("75 — balanced",""),("60 — aggressive",""),("Custom","")])
+    if qi==3:
+        show_cursor(); print(f"\n  Quality (1-100): ", end="")
+        try: q=int(input())
+        except: q=75
+        hide_cursor()
+    else: q=[85,75,60][qi]
+    print(f"  {GR}✓ quality={q}{R}")
+
+    fi = arrow_menu("2. Format", [("Same as input",""),("JPEG",""),("WebP","smaller than JPEG"),("PNG","lossless")])
+    fmt=[None,"jpg","webp","png"][fi]
+    print(f"  {GR}✓ format={fmt or 'same'}{R}")
+
+    ri = arrow_menu("3. Resize", [("No resize",""),("50%",""),("25%",""),("Custom %","")])
+    if ri==3:
+        show_cursor(); print(f"\n  Scale % (e.g. 40): ", end="")
+        try: scale=int(input())
+        except: scale=100
+        hide_cursor()
+    else: scale=[None,50,25][ri]
+    print(f"  {GR}✓ resize={str(scale)+'%' if scale else 'none'}{R}")
+
+    show_cursor()
+    print(f"\n  {B}4. Suffix{R}  {DIM}(default: _compressed){R}\n  > ", end="")
+    s=input().strip(); suffix=s if s else "_compressed"
+    print(f"\n  {B}5. Output folder{R}  {DIM}(↵ = same){R}\n  > ", end="")
+    d=input().strip(); out_dir=d if d else None
+    if out_dir: os.makedirs(out_dir, exist_ok=True)
+    hide_cursor()
+    print(f"  {GR}✓ suffix={suffix}  out={out_dir or 'same'}{R}\n")
+    show_cursor()
+    return {"quality":q,"out_fmt":fmt,"scale":scale,"suffix":suffix,"out_dir":out_dir}
+
+# ── Output path ────────────────────────────────────────────────────────────────
+
+def out_path(src, suffix, out_dir, new_ext=None):
+    base,ext = os.path.splitext(os.path.basename(src))
+    folder   = out_dir if out_dir else os.path.dirname(src)
+    return os.path.join(folder, f"{base}{suffix}{'.'+new_ext if new_ext else ext}")
+
+# ── Video compress ─────────────────────────────────────────────────────────────
+
+def compress_videos(files, opts):
+    clear(); header("video")
+    print(f"  {B}Compressing {len(files)} video(s){R}\n  {hr()}\n")
+    results = []
+    for idx,(name,path,orig) in enumerate(files,1):
+        print(f"  {BL}[{idx}/{len(files)}]{R} {B}{name}{R}")
+        print(f"         {DIM}Original: {sizeof_fmt(orig)}{R}")
+        dur = get_duration(path)
+        if not dur or dur<1:
+            print(f"         {RD}✗ skipping — can't read duration{R}\n")
+            results.append((name,False,"no duration")); continue
+        vbr = target_kbps(opts["target_mb"], dur, opts["audio_kbps"])
+        dst = out_path(path, opts["suffix"], opts["out_dir"])
+        print(f"         {DIM}{fmt_dur(dur)} · {vbr} kbps → {dst}{R}\n")
+        bar = Bar(38); bar.label="Pass 1/2"; bar.start()
+        t0  = time.time()
+        ok,stderr = _2pass(path, dst, vbr, opts["audio_kbps"], opts["codec"], bar)
+        el  = time.time()-t0
+        if ok and os.path.exists(dst):
+            ns = os.path.getsize(dst)
+            bar.finish(f"{sizeof_fmt(ns)}  ({(1-ns/orig)*100:.0f}% smaller)  {DIM}{el:.0f}s{R}")
+            results.append((name,True,dst,orig,ns))
+        else:
+            bar.finish("failed")
+            for l in [l for l in stderr.splitlines() if l.strip()][-4:]:
+                print(f"           {DIM}{l}{R}")
+            results.append((name,False,"ffmpeg error"))
+        print()
+    for f in ("ffmpeg2pass-0.log","ffmpeg2pass-0.log.mbtree","x265_2pass.log","x265_2pass.log.cutree"):
+        try: os.remove(f)
+        except: pass
+    return results
+
+def _2pass(src, dst, vbr, abr, codec, bar):
+    null = "/dev/null"
+    if codec=="libx265":
+        p1=["ffmpeg","-y","-i",src,"-c:v",codec,"-b:v",f"{vbr}k","-x265-params","pass=1","-an","-f","null",null]
+        px=["-x265-params","pass=2"]
+    else:
+        p1=["ffmpeg","-y","-i",src,"-c:v",codec,"-b:v",f"{vbr}k","-pass","1","-an","-f","null",null]
+        px=["-pass","2"]
+    au=["-c:a","aac","-b:a",f"{abr}k"] if abr else ["-an"]
+    p2=["ffmpeg","-y","-i",src,"-c:v",codec,"-b:v",f"{vbr}k"]+px+au+[dst]
+    dur_re  = re.compile(r"Duration:\s*(\d+):(\d+):([\d.]+)")
+    time_re = re.compile(r"time=(\d+):(\d+):([\d.]+)")
+    stderr_all=""
+    for step,cmd in [(1,p1),(2,p2)]:
+        bar.label=f"Pass {step}/2"; bar.update(0 if step==1 else 50)
+        proc=subprocess.Popen(cmd,stderr=subprocess.PIPE,text=True)
+        total=None
+        for line in proc.stderr:
+            stderr_all+=line
+            if total is None:
+                m=dur_re.search(line)
+                if m: total=int(m.group(1))*3600+int(m.group(2))*60+float(m.group(3))
+            m=time_re.search(line)
+            if m and total:
+                cur=int(m.group(1))*3600+int(m.group(2))*60+float(m.group(3))
+                bar.update((0 if step==1 else 50)+cur/total*50)
+        proc.wait()
+        if proc.returncode!=0: return False,stderr_all
+    return True,stderr_all
+
+# ── Image compress ─────────────────────────────────────────────────────────────
+
+def compress_images(files, opts):
+    clear(); header("image")
+    print(f"  {B}Compressing {len(files)} image(s){R}\n  {hr()}\n")
+    results=[]
+    for idx,(name,path,orig) in enumerate(files,1):
+        print(f"  {BL}[{idx}/{len(files)}]{R} {B}{name}{R}")
+        print(f"         {DIM}Original: {sizeof_fmt(orig)}{R}")
+        dst=out_path(path, opts["suffix"], opts["out_dir"], opts["out_fmt"])
+        print(f"         {DIM}→ {dst}{R}\n")
+        bar=Bar(38); bar.label="converting"; bar.start(); bar.update(20)
+        t0=time.time()
+        cmd=["ffmpeg","-y","-i",path]
+        vf=[]
+        if opts["scale"]: vf.append(f"scale=iw*{opts['scale']}/100:ih*{opts['scale']}/100")
+        if vf: cmd+=["-vf",",".join(vf)]
+        ext=os.path.splitext(dst)[1].lower()
+        if ext in (".jpg",".jpeg"): cmd+=["-q:v",str(max(2,int(31-opts["quality"]*29/100)))]
+        elif ext==".webp": cmd+=["-quality",str(opts["quality"])]
+        cmd.append(dst)
+        bar.update(50)
+        proc=subprocess.run(cmd,capture_output=True,text=True)
+        el=time.time()-t0
+        bar.update(95)
+        if proc.returncode==0 and os.path.exists(dst):
+            ns=os.path.getsize(dst)
+            bar.finish(f"{sizeof_fmt(ns)}  ({(1-ns/orig)*100:+.0f}%)  {DIM}{el:.1f}s{R}")
+            results.append((name,True,dst,orig,ns))
+        else:
+            bar.finish("failed")
+            for l in [l for l in proc.stderr.splitlines() if l.strip()][-4:]:
+                print(f"           {DIM}{l}{R}")
+            results.append((name,False,"ffmpeg error"))
+        print()
+    return results
+
+# ── Summary ────────────────────────────────────────────────────────────────────
+
+def summary(results):
+    print(f"  {hr()}\n  {B}Summary{R}\n")
+    ok=[r for r in results if r[1]]; fail=[r for r in results if not r[1]]
+    for r in ok:
+        n,_,dst,o,nw=r
+        print(f"  {GR}✓{R} {n}\n     {DIM}{sizeof_fmt(o)} → {sizeof_fmt(nw)}  ({(1-nw/o)*100:.0f}% reduction)\n     {dst}{R}")
+    for r in fail:
+        print(f"  {RD}✗{R} {r[0]}  {DIM}({r[2]}){R}")
+    print(f"\n  {GR}{len(ok)} succeeded{R}  {(RD+str(len(fail))+' failed'+R) if fail else DIM+'0 failed'+R}\n")
+
+# ── Entry ──────────────────────────────────────────────────────────────────────
+
+def main():
+    folder = os.path.abspath(sys.argv[1] if len(sys.argv)>1 else ".")
+    os.chdir(folder)
+    if not shutil.which("ffmpeg"):
+        print(f"\n  {RD}ffmpeg not found.{R}  brew install ffmpeg\n"); sys.exit(1)
+
+    mode  = pick_mode()
+    exts  = VIDEO_EXTS if mode=="video" else IMAGE_EXTS
+    files = [(n, os.path.join(folder,n), os.path.getsize(os.path.join(folder,n)))
+             for n in sorted(os.listdir(folder))
+             if os.path.splitext(n)[1].lower() in exts]
+
+    if not files:
+        clear(); header(mode)
+        print(f"  {YL}No {mode} files found in:{R} {folder}\n"); sys.exit(0)
+
+    selected = pick_files(files, mode)
+
+    if mode=="video":
+        results = compress_videos(selected, video_opts(selected))
+    else:
+        results = compress_images(selected, image_opts(selected))
+
+    summary(results)
+
+if __name__=="__main__":
+    main()
